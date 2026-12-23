@@ -1,25 +1,27 @@
 # -*- coding: utf-8 -*-
-"""Client for Cinejoy / api.shegu.st (TMDB-based HLS streams)."""
+"""Client for Cinejoy / api2.wing.st (TMDB-based HLS streams)."""
 
 from __future__ import annotations
 
 import json
 import re
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 
 from providerModules.a4kEmbeds import request as http
-from providerModules.a4kEmbeds.core import tools
+from providerModules.a4kEmbeds.core import playlist_quality, tools
 from providerModules.a4kEmbeds.crypto import aes_gcm_decrypt
 from providerModules.a4kEmbeds.wasm.crush_seal import seal_request
 
-_API_BASE = "https://api.shegu.st"
-_SUBS_BASE = "https://subtitles.shegu.st"
-_REFERER = "https://cinejoy.to/"
-_ORIGIN = "https://cinejoy.to"
+_API_BASE = "https://api2.wing.st"
+_SUBS_BASE = "https://subs2.wing.st"
+_REFERER = "https://cinejoy.pk/"
+_ORIGIN = "https://cinejoy.pk"
 
 _PREFIX = b"lumen-gate-v2"
 _HEADER_LEN = 98
 _IV_LEN = 12
+_SERVER_TIMEOUT = 8
 
 _servers_cache = None
 
@@ -53,6 +55,7 @@ def _post_encrypted(path, payload):
             "Referer": _REFERER,
             "Origin": _ORIGIN,
         },
+        timeout=_SERVER_TIMEOUT,
     )
     if response is None or getattr(response, "status_code", 500) >= 400:
         status = getattr(response, "status_code", "no response")
@@ -105,17 +108,32 @@ def _unwrap_stream(payload):
     }
 
 
+def _is_image_wrapped(playlist, url):
+    """Some servers hide the video inside images that only their web player unpacks."""
+    segments = [line for line in playlist.splitlines() if line and not line.startswith("#")]
+    if "#EXTINF" not in playlist or not segments:
+        return False
+    headers = dict(playback_headers(), Range="bytes=0-11")
+    segment = http.get(urllib.parse.urljoin(url, segments[0]), headers=headers, timeout=_SERVER_TIMEOUT)
+    head = segment.content[:12]
+    return head.startswith((b"\x89PNG", b"\xff\xd8\xff", b"GIF8")) or head[8:] == b"WEBP"
+
+
 def _resolve_on_server(path, payload, server, tmdb_id, label):
     try:
-        result = _post_encrypted(f"/{server}{path}", payload)
+        stream = _unwrap_stream(_post_encrypted(f"/{server}{path}", payload))
+        playlist = stream and http.get(stream["url"], headers=playback_headers(), timeout=_SERVER_TIMEOUT)
+        if stream and _is_image_wrapped(playlist.text, stream["url"]):
+            stream = None
     except Exception as exc:
         tools.log(f"cinejoy: {server} failed for {label} ({exc})", "info")
         return None
 
-    stream = _unwrap_stream(result)
-    if not stream:
+    if not stream or playlist.status_code >= 400 or "#EXTM3U" not in playlist.text:
         tools.log(f"cinejoy: {server} no stream for {label}", "info")
         return None
+
+    stream["quality"] = playlist_quality(playlist.text, stream["url"])
 
     stream["server"] = server
     return stream
@@ -125,8 +143,9 @@ def _collect_streams(path, payload, tmdb_id, label, servers=None):
     servers = servers or get_servers() or [_default_server()]
     seen_urls = set()
     streams = []
-    for server in servers:
-        stream = _resolve_on_server(path, payload, server, tmdb_id, label)
+    with ThreadPoolExecutor(max_workers=len(servers)) as pool:
+        resolved = list(pool.map(lambda name: _resolve_on_server(path, payload, name, tmdb_id, label), servers))
+    for stream in resolved:
         if not stream:
             continue
         url = stream.get("url")

@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""Cinejoy adaptive provider (api.shegu.st / TMDB IDs)."""
+"""Cinejoy adaptive provider (api2.wing.st / TMDB IDs)."""
 
 from __future__ import annotations
 
 from providerModules.a4kEmbeds import cinejoy_api
-from providerModules.a4kEmbeds.core import tools
+from providerModules.a4kEmbeds.core import tmdb_numbers, tools
 from providerModules.a4kEmbeds.listitem import build_hls_listitem
 
 
@@ -26,7 +26,7 @@ def _build_sources(title_label, streams, extra=None):
         server = stream.get("server") or "Cinejoy"
         entry = {
             "release_title": f"{title_label} [Cinejoy {server}]",
-            "quality": "1080p",
+            "quality": stream["quality"],
             "url": url,
             "referer": cinejoy_api._REFERER,
             "info": {"CINEJOY", server.upper()},
@@ -38,34 +38,6 @@ def _build_sources(title_label, streams, extra=None):
     return sources
 
 
-def _season_episode(simple_info):
-    season = None
-    episode = None
-    for s_key in ("tvdb_season_number", "season_number", "alternative_season"):
-        value = simple_info.get(s_key)
-        if value not in (None, ""):
-            try:
-                season = int(value)
-                break
-            except (TypeError, ValueError):
-                continue
-    for e_key in (
-        "tvdb_episode_number",
-        "episode_number",
-        "alternative_episode",
-        "simkl_episode_number",
-        "absolute_number",
-    ):
-        value = simple_info.get(e_key)
-        if value not in (None, ""):
-            try:
-                episode = int(value)
-                break
-            except (TypeError, ValueError):
-                continue
-    return season or 1, episode or 1
-
-
 class sources:
     def episode(self, simple_info, all_info, **kwargs):
         tmdb_id = _tmdb_id(simple_info, all_info)
@@ -73,7 +45,7 @@ class sources:
             tools.log("cinejoy: missing tmdb_id", "info")
             return []
 
-        season, episode = _season_episode(simple_info)
+        season, episode = tmdb_numbers(simple_info)
         title = (
             simple_info.get("show_title")
             or (all_info or {}).get("info", {}).get("tvshowtitle")

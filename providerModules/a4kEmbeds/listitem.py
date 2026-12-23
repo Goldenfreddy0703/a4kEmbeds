@@ -6,11 +6,13 @@ from __future__ import annotations
 import os
 import re
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 
 import xbmcgui
 import xbmcvfs
 
 from providerModules.a4kEmbeds import request as http
+from providerModules.a4kEmbeds.hls_time import shift_subtitles
 
 
 def split_stream_url(url_with_headers):
@@ -37,7 +39,20 @@ _SUB_LABEL_CODES = {
     "russian": "rus",
     "spanish": "spa",
     "japanese": "jpn",
+    "chinese": "chi",
+    "dutch": "dut",
+    "hindi": "hin",
+    "indonesian": "ind",
+    "korean": "kor",
+    "malay": "may",
+    "polish": "pol",
+    "thai": "tha",
+    "turkish": "tur",
+    "vietnamese": "vie",
 }
+
+# Kodi shows the file name as the track name, so each file is named after its label.
+_SUBTITLE_DIR = "special://temp/a4kEmbeds_subs/"
 
 _VTT_TIME_RE = re.compile(
     r"(?P<start>\d{1,2}:\d{2}(?::\d{2})?\.\d{3})\s*-->\s*(?P<end>\d{1,2}:\d{2}(?::\d{2})?\.\d{3})"
@@ -114,14 +129,50 @@ def _subtitle_language(track):
     return "und"
 
 
-def clear_temporary_subtitles():
-    _, files = xbmcvfs.listdir("special://temp/")
-    for fname in files:
-        if fname.startswith("TemporarySubs"):
-            xbmcvfs.delete(f"special://temp/{fname}")
+def _save_subtitles(files):
+    """Write [(file name, bytes)], drop the previous video's files and return the Kodi paths.
+
+    Files already there stay untouched: when a source is opened twice, Kodi may be reading them.
+    """
+    folder = xbmcvfs.translatePath(_SUBTITLE_DIR)
+    os.makedirs(folder, exist_ok=True)
+    for name, content in files:
+        path = os.path.join(folder, name)
+        if os.path.exists(path):
+            with open(path, "rb") as handle:
+                if handle.read() == content:
+                    continue
+        with open(path, "wb") as handle:
+            handle.write(content)
+    names = [name for name, _ in files]
+    for old in set(os.listdir(folder)) - set(names):
+        try:
+            os.remove(os.path.join(folder, old))
+        except OSError:
+            pass  # still open in the player, the next video removes it
+    return [_SUBTITLE_DIR + name for name in names]
 
 
-def download_megaplay_subtitles(tracks, referer_root):
+def _subtitle_filename(track, extension, used):
+    """"English (Signs & Songs)" -> "Signs & Songs.eng.ass"; Kodi adds the language itself."""
+    label, language = (track.get("label") or "").strip(), _subtitle_language(track)
+    name, _, detail = label.partition(" (")
+    detail = detail.rpartition(")")[0]
+    if language == "und":
+        name = label
+    elif detail and not re.match(r"Track \d+", detail):
+        name = detail
+    name = name.encode("ascii", "ignore").decode("ascii")
+    name = re.sub(r"[^\w &+@()\[\]-]+", " ", name).strip() or "Subtitle"
+    unique, number = name, 1
+    while (unique, language) in used:
+        number += 1
+        unique = f"{name} {number}"
+    used.add((unique, language))
+    return f"{unique}.{language}.{extension}"
+
+
+def download_megaplay_subtitles(tracks, referer_root, delay=0):
     """Download MegaPlay VTT tracks to special://temp and return Kodi subtitle paths."""
     if not tracks:
         return []
@@ -131,16 +182,14 @@ def download_megaplay_subtitles(tracks, referer_root):
         key=lambda track: (not bool(track.get("default")), (track.get("label") or "").lower()),
     )
 
-    clear_temporary_subtitles()
     headers = {
         "User-Agent": "iPad",
         "Referer": referer_root,
         "Origin": referer_root.rstrip("/"),
     }
-    temp_dir = xbmcvfs.translatePath("special://temp/")
-    subtitle_paths = []
+    files, used = [], set()
 
-    for idx, track in enumerate(tracks):
+    for track in tracks:
         sub_url = track.get("file")
         if not sub_url:
             continue
@@ -155,15 +204,34 @@ def download_megaplay_subtitles(tracks, referer_root):
         if not srt_content.strip():
             continue
 
-        lang = _subtitle_language(track)
-        fname = f"TemporarySubs.{idx}.{lang}.srt"
-        fname = fname.encode(encoding="ascii", errors="ignore").decode(encoding="ascii")
-        fpath = os.path.join(temp_dir, fname)
-        with open(fpath, "w", encoding="utf-8") as handle:
-            handle.write(srt_content)
-        subtitle_paths.append(f"special://temp/{fname}")
+        files.append((_subtitle_filename(track, "srt", used), shift_subtitles(srt_content.encode("utf-8"), delay)))
 
-    return subtitle_paths
+    return _save_subtitles(files)
+
+
+def download_subtitles(tracks, headers, delay=0):
+    """Save ready-made subtitle files ({"url", "label", "format"}) and return their Kodi paths, in order.
+
+    ``delay`` is the stream's start time, see hls_time.
+    """
+
+    def fetch(track):
+        try:
+            response = http.get(track["url"], headers=headers, timeout=10)
+            return response.content if response.status_code < 400 else None
+        except Exception:
+            return None
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        contents = list(pool.map(fetch, tracks))
+    used = set()
+    return _save_subtitles(
+        [
+            (_subtitle_filename(track, track["format"], used), shift_subtitles(content, delay))
+            for track, content in zip(tracks, contents)
+            if content
+        ]
+    )
 
 
 def build_playable_listitem(url, headers=None, subtitle_paths=None):

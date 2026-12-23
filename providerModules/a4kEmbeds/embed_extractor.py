@@ -11,7 +11,7 @@ import urllib.parse
 
 from providerModules.a4kEmbeds import jsunpack
 from providerModules.a4kEmbeds import request as http
-from providerModules.a4kEmbeds.core import tools
+from providerModules.a4kEmbeds.core import playlist_quality, tools
 from providerModules.a4kEmbeds.crypto.pyaes.aes import AESModeOfOperationCBC
 
 _EDGE_UA = (
@@ -229,9 +229,11 @@ def _megaplay_playback_url(file_url):
     path_key = _megaplay_path_key(file_url)
     token = _megaplay_build_token(path_key)
     variant_name = "index-f1-v1-a1.m3u8"
-    response = http.get(file_url, headers=_MEGAPLAY_PLAY_HEADERS)
-    if response is not None and getattr(response, "status_code", 200) < 400:
-        variant = _megaplay_pick_variant(getattr(response, "text", "") or "", file_url)
+    master = http.get_text(file_url, headers=_MEGAPLAY_PLAY_HEADERS)
+    if "#EXT-X-MEDIA:TYPE=AUDIO" in master:
+        variant_name = "master.m3u8"  # audio is in its own playlists: a single variant would play silent
+    else:
+        variant = _megaplay_pick_variant(master, file_url)
         if variant:
             variant_name = variant.rsplit("/", 1)[-1].split("?", 1)[0]
     return (
@@ -299,6 +301,19 @@ def _megaplay_caption_tracks(data):
         if track.get("kind") == "captions" and track.get("file"):
             tracks.append(track)
     return tracks
+
+
+def megaplay_quality(url, referer=None):
+    """Best quality the MegaPlay page really offers; None when it has no video (e.g. no dub)."""
+    final_url, html = _fetch_page(url, referer=referer)
+    data = _megaplay_api_data(final_url, html, referer=referer or final_url) if html else None
+    file_url = _megaplay_file_url(data) if data else None
+    if not file_url:
+        return None
+    master = http.get_text(file_url, headers=_MEGAPLAY_PLAY_HEADERS)
+    if not master:
+        return None
+    return playlist_quality(master)
 
 
 def resolve_megaplay_embed(url, referer=None):

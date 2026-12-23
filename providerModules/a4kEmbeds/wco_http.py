@@ -76,7 +76,7 @@ def request(method, url, data=None, headers=None, timeout=20):
 
     response = None
     status = 0
-    for attempt in range(2):
+    for attempt in range(3):
         if method.upper() == "POST":
             response = _session.post(
                 url,
@@ -96,6 +96,10 @@ def request(method, url, data=None, headers=None, timeout=20):
         status = getattr(response, "status_code", 0) or 0
         if status in (200, 204):
             break
+
+        if status == 503 and attempt < 2:  # the site's rate limit; an empty answer would read as "no such show"
+            time.sleep(2.5)
+            continue
 
         server = (getattr(response, "headers", {}) or {}).get("server", "")
         if status == 403 and str(server).lower() == "cloudflare" and attempt == 0:

@@ -8,9 +8,9 @@ from providerModules.a4kEmbeds.crypto.ecdsa.ecdh import ECDH
 
 # Embedded server static public keys from crush.wasm data section (key_id index).
 SERVER_PUBLIC_KEYS = {
-    1: bytes.fromhex(
-        "0483c7a82132b8516e3eb4061b82e9c881cc585593a4709001131bff7443eabc1"
-        "701c1f0d50e23ac02b0b9a5979903dbd7e9055aab5e4a5532132d1d200707f5f2"
+    2: bytes.fromhex(
+        "045c88a0ae33c683a4872590b04b22f4774a4fe1c6ecf74785c74a919a71207ca9"
+        "4f9e6b5a7854c3aa3b44ee46bc444fea694b9f23bcd80f864ecbef48c1ef6e14"
     ),
 }
 

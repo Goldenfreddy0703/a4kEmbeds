@@ -37,7 +37,7 @@ _C2S_INFO = _PREFIX + b"|c2s"
 _S2C_INFO = _PREFIX + b"|s2c"
 _NONCE_LEN = 44
 _HEADER_LEN = 98
-_DEFAULT_KEY_ID = 1
+_DEFAULT_KEY_ID = 2
 
 
 def _bswap32(value: int) -> int:

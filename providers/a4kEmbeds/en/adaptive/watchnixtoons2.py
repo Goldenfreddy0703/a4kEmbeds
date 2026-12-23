@@ -4,18 +4,8 @@
 from __future__ import annotations
 
 from providerModules.a4kEmbeds import wco_api
-from providerModules.a4kEmbeds.core import tools
+from providerModules.a4kEmbeds.core import int_field, tools
 from providerModules.a4kEmbeds.listitem import build_playable_listitem
-
-
-def _int_field(simple_info, key):
-    value = (simple_info or {}).get(key)
-    if value in (None, ""):
-        return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
 
 
 def _is_anime_scrape(simple_info):
@@ -27,46 +17,18 @@ def _is_anime_scrape(simple_info):
 
 
 def _scrape_coordinates(simple_info):
-    """Return (season, episode) for WCO's Season X Episode Y titles."""
-    if _is_anime_scrape(simple_info):
-        episode_keys = (
-            "alternative_episode",
-            "simkl_episode_number",
-            "absolute_number",
-            "episode_number",
-            "tvdb_episode_number",
-        )
-    else:
-        tvdb_season = _int_field(simple_info, "tvdb_season_number")
-        tvdb_episode = _int_field(simple_info, "tvdb_episode_number")
-        if tvdb_season is not None and tvdb_episode is not None:
-            return tvdb_season, tvdb_episode
-
-        episode_keys = (
-            "tvdb_episode_number",
-            "episode_number",
-            "alternative_episode",
-            "simkl_episode_number",
-        )
-
-    season_keys = ("tvdb_season_number", "season_number", "alternative_season")
-
-    season = None
-    for key in season_keys:
-        season = _int_field(simple_info, key)
-        if season is not None:
-            break
-
-    episode = None
-    for key in episode_keys:
-        episode = _int_field(simple_info, key)
-        if episode is not None:
-            break
-
-    if episode is None and not _is_anime_scrape(simple_info):
-        episode = _int_field(simple_info, "absolute_number")
-
-    return season, episode or 1
+    """(season, episode, absolute): WCO's seasons follow TVDB; absolute is for anime pages numbered straight through."""
+    season = int_field(simple_info, "tvdb_season_number", "season_number", "alternative_season")
+    episode = int_field(
+        simple_info, "tvdb_episode_number", "episode_number", "alternative_episode", "simkl_episode_number"
+    )
+    tmdb_season, tmdb_episode = int_field(simple_info, "tmdb_season"), int_field(simple_info, "tmdb_episode")
+    if tmdb_season == 0:
+        season = 0  # Prism hands TVDB specials over as season 1
+    absolute = int_field(simple_info, "simkl_episode_number", "alternative_episode", "absolute_number")
+    if tmdb_season == 1 and tmdb_episode:
+        absolute = tmdb_episode
+    return season, episode or absolute or 1, absolute
 
 
 def _build_source(show_title, episode, episode_url, *, season=None, lang=None, is_anime=False, quality="1080p"):
@@ -91,7 +53,7 @@ def _build_source(show_title, episode, episode_url, *, season=None, lang=None, i
 
 class sources:
     def episode(self, simple_info, all_info, **kwargs):
-        season, episode = _scrape_coordinates(simple_info)
+        season, episode, absolute = _scrape_coordinates(simple_info)
         is_anime = _is_anime_scrape(simple_info)
         show_title = (
             simple_info.get("show_title")
@@ -109,10 +71,13 @@ class sources:
             season,
             episode,
             split_langs=is_anime,
+            year=simple_info.get("year"),
+            absolute=absolute,
         )
+        matches = [match for match in matches if not wco_api.is_premium_only(match["url"])]
         if not matches:
             tools.log(
-                f"watchnixtoons2: no episodes for '{show_title}' S{season}E{episode}",
+                f"watchnixtoons2: no free episodes for '{show_title}' S{season}E{episode}",
                 "info",
             )
             return []

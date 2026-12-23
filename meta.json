@@ -1,9 +1,9 @@
 {
   "author": "Prism",
-  "version": "0.4.2",
+  "version": "0.4.3",
   "name": "a4kEmbeds",
-  "update_directory": "",
-  "remote_meta": "",
+  "update_directory": "https://github.com/Goldenfreddy0703/a4kEmbeds/archive/",
+  "remote_meta": "https://raw.githubusercontent.com/Goldenfreddy0703/a4kEmbeds/main/meta.json",
   "seren_version": "0.1.37",
   "services": []
 }

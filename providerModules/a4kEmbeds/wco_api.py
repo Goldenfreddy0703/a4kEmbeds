@@ -5,9 +5,14 @@ from __future__ import annotations
 
 import html
 import json
+import os
 import re
+import time
 import urllib.parse
-from difflib import SequenceMatcher
+from functools import partial
+
+import requests
+import xbmcvfs
 
 try:
     from bs4 import BeautifulSoup
@@ -20,6 +25,8 @@ from providerModules.a4kEmbeds.core import tools
 BASE_URL = "https://www.wcostream.tv/"
 WCO_UA = wco_http.WCO_HTTP_UA
 _series_episodes_cache = {}
+_SHOW_LIST_MAX_AGE = 24 * 60 * 60
+_MAX_SEARCHES = 5  # each costs ~1.5s (host throttle)
 
 
 def _default_headers():
@@ -36,18 +43,24 @@ def _request(method, url, data=None, headers=None, use_cache=True):
 
     status = 0
     text = ""
-    response = wco_http.request(
-        method,
-        url,
-        data=data,
-        headers=request_headers,
-        timeout=20,
-    )
+    try:
+        response = wco_http.request(
+            method,
+            url,
+            data=data,
+            headers=request_headers,
+            timeout=20,
+        )
+    except requests.RequestException as exc:
+        tools.log(f"wco: {url} failed ({exc})", "info")
+        return None
 
     if response is not None:
         status = getattr(response, "status_code", 0) or 0
         if status < 400:
             text = getattr(response, "text", "") or ""
+        else:
+            tools.log(f"wco: HTTP {status} for {url}", "info")
 
     return text or None
 
@@ -57,7 +70,6 @@ def _clean_title(title):
         return ""
     cleaned = re.sub(r"\s*\([^)]*\)", "", title)
     cleaned = re.sub(r"\s*\[[^\]]*\]", "", cleaned)
-    cleaned = re.sub(r"\s*:\s*[^:]*$", "", cleaned)
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
@@ -73,6 +85,36 @@ def _truncate_search_title(title, max_length=40):
     if words:
         return words[0][:max_length]
     return title[:max_length]
+
+
+def _show_list(name):
+    """Every show on one of the site's list pages, kept on disk for a day (WatchNixtoons2 addon's method)."""
+    path = xbmcvfs.translatePath(f"special://temp/a4kEmbeds_wco_{name}.json")
+    try:
+        if time.time() - os.path.getmtime(path) < _SHOW_LIST_MAX_AGE:
+            with open(path, encoding="utf-8") as cached:
+                return json.load(cached)
+    except (OSError, ValueError):
+        pass
+
+    shows = _parse_show_list(_request("GET", BASE_URL + name) or "")
+    if shows:
+        try:
+            with open(path, "w", encoding="utf-8") as cached:
+                json.dump(shows, cached)
+        except OSError as exc:
+            tools.log(f"wco: could not save {name} ({exc})", "info")
+    return shows
+
+
+def _parse_show_list(page):
+    start = page.find('"anime-search"')
+    end = page.find('"bartitle"', start)
+    if start == -1 or end == -1:
+        return []
+    rows = re.findall(r'<li(?:\sdata-id="\d+")?>\s*<a href="([^"]+)"[^>]*>([^<]+)', page[start:end])
+    # Without "?season=all&lang=sub" the show page holds the subbed and dubbed episodes together.
+    return [{"title": name.strip(), "url": urllib.parse.urljoin(BASE_URL, link.split("?")[0])} for link, name in rows]
 
 
 def search_series(title):
@@ -131,7 +173,7 @@ def search_series(title):
                 }
             )
 
-    return results[:10]
+    return results
 
 
 def get_episodes_from_series(series_url):
@@ -194,110 +236,56 @@ def _normalize_series_base_title(title):
     return base
 
 
-def _titles_match(search_title, series_title):
-    common_words = {"the", "a", "an", "and", "or", "but", "in", "on", "at", "to", "for", "of", "with", "by"}
-
-    def clean_for_matching(value):
-        cleaned = re.sub(r"[^\w\s]", " ", value.lower())
-        words = [word for word in cleaned.split() if word not in common_words]
-        return " ".join(words)
-
-    clean_search = clean_for_matching(search_title)
-    clean_series = clean_for_matching(series_title)
-    if clean_search in clean_series or clean_series in clean_search:
-        return True
-    search_words = set(clean_search.split())
-    series_words = set(clean_series.split())
-    if not search_words or not series_words:
-        return False
-    overlap = len(search_words.intersection(series_words))
-    total = len(search_words.union(series_words))
-    return (overlap / total) >= 0.6 if total else False
+def _series_key(title):
+    key = _normalize_series_base_title(html.unescape(title or "")).lower().replace("&", " and ")
+    key = re.sub(r"['’`]", "", key)
+    key = re.sub(r"[\W_]+", " ", key).strip()
+    key = re.sub(r"\s(?:season \d+|\d+(?:st|nd|rd|th) season)$", "", key)
+    return re.sub(r"^the ", "", key)
 
 
-def _get_series_variants(series_results):
-    if not series_results:
-        return []
-    anchor_base = _normalize_series_base_title(series_results[0]["title"]).lower()
-    variants = []
-    seen_urls = set()
-    for series in series_results:
-        series_base = _normalize_series_base_title(series["title"]).lower()
-        same_show = series_base == anchor_base or _titles_match(series_results[0]["title"], series["title"])
-        if not same_show or series["url"] in seen_urls:
-            continue
-        seen_urls.add(series["url"])
-        variants.append(series)
-    return variants or [series_results[0]]
+def _get_series_variants(series_results, titles, year=None):
+    """Series pages for exactly this show; a "Title (year)" page or ".../title-year" link wins over a plain one."""
+    keys = {_series_key(title) for title in titles} - {""}
+    dated = {f"{key} {year}" for key in keys} if year else set()
+    by_url = {row["url"]: (row, _series_key(row["title"])) for row in series_results}
+    slugs = {url: _series_key(url.rstrip("/").rsplit("/", 1)[-1]) for url in by_url}
+    return [row for url, (row, key) in by_url.items() if key in dated or slugs[url] in dated] or [
+        row for row, key in by_url.values() if key in keys
+    ]
 
 
-def _fuzzy_title_match(search_title, candidates):
-    if not search_title or not candidates:
-        return list(range(len(candidates)))
+def find_episode_match(episodes, target_season, target_episode, is_anime=False, absolute=None):
+    """WCO names season 1 "Episode 3", later ones "Season 2 Episode 3", and some old cartoons "Episode 203"."""
+    titles = [row["title"] for row in episodes]
+    has_seasons = any(re.search(r"season\s+\d", title, re.IGNORECASE) for title in titles)
+    coded = not is_anime and not any(re.match(r"episode\s+0*1(?!\d)", title, re.IGNORECASE) for title in titles)
+    # Unseasoned numbers mean season 1, unless an anime page is numbered straight through.
+    unseasoned_ok = target_season in (None, 1) or bool(target_season and is_anime and not has_seasons)
+    if is_anime and not has_seasons and target_season not in (None, 0, 1) and absolute:
+        target_episode = absolute
 
-    search_lower = search_title.lower()
-    matches = []
-    for index, candidate in enumerate(candidates):
-        candidate_lower = (candidate or "").lower()
-        if search_lower in candidate_lower or candidate_lower in search_lower:
-            matches.append(index)
-            continue
-        if SequenceMatcher(None, search_lower, candidate_lower).ratio() >= 0.55:
-            matches.append(index)
-    return matches
-
-
-def find_episode_match(episodes, target_season, target_episode, search_title=None):
     matches = []
     for episode in episodes:
         title_text = episode["title"]
-        if target_season is not None:
-            season_episode_pattern = re.compile(
-                rf"season\s+{target_season}\s+episode\s+{target_episode}(?!\d)",
-                re.IGNORECASE,
-            )
-            if season_episode_pattern.search(title_text):
-                episode["match_type"] = "season_episode"
-                episode["priority"] = 1
-                matches.append(episode)
-                continue
-
-        episode_only_pattern = re.compile(rf"episode\s+{target_episode}(?!\d)", re.IGNORECASE)
-        if episode_only_pattern.search(title_text) and not re.search(
-            r"season\s+\d+", title_text, re.IGNORECASE
+        if re.search(r"season\s+\d", title_text, re.IGNORECASE):
+            if target_season is not None and re.search(
+                rf"season\s+0*{target_season}\s+episode\s+(?:\d+\s*-\s*)?0*{target_episode}(?!\.?\d)", title_text, re.IGNORECASE
+            ):
+                matches.append(dict(episode, priority=1))
+        elif coded and target_season and re.search(
+            rf"episode\s+{target_season}{target_episode:02d}(?!\.?\d)", title_text, re.IGNORECASE
         ):
-            episode["match_type"] = "episode_only"
-            episode["priority"] = 2
-            matches.append(episode)
-            continue
-
-        episode_number_pattern = re.compile(rf"\b{target_episode}\b(?!\d)", re.IGNORECASE)
-        if episode_number_pattern.search(title_text):
-            episode["match_type"] = "episode_number"
-            episode["priority"] = 3
-            matches.append(episode)
-
-    matches.sort(key=lambda row: row.get("priority", 99))
-    if search_title and matches:
-        fuzzy_targets = [
-            f"{row.get('series_title', '')} {row.get('title', '')}".strip() or row.get("title", "")
-            for row in matches
-        ]
-        indices = _fuzzy_title_match(search_title, fuzzy_targets)
-        if not indices:
-            indices = _fuzzy_title_match(
-                search_title,
-                [row.get("series_title", "") or row.get("title", "") for row in matches],
-            )
-        if indices:
-            filtered = []
-            for rank, index in enumerate(indices):
-                row = matches[index]
-                row["title_rank"] = rank
-                filtered.append(row)
-            return filtered
-        return matches
-    return matches
+            matches.append(dict(episode, priority=1))
+        elif unseasoned_ok and re.search(rf"episode\s+0*{target_episode}(?!\.?\d)", title_text, re.IGNORECASE):
+            matches.append(dict(episode, priority=2))
+        elif (
+            unseasoned_ok
+            and not re.search(r"episode\s+\d", title_text, re.IGNORECASE)
+            and re.search(rf"\b{target_episode}\b", title_text)
+        ):
+            matches.append(dict(episode, priority=3))
+    return sorted(matches, key=lambda row: row["priority"])
 
 
 def _is_dub_episode(episode_data):
@@ -330,34 +318,20 @@ def _pick_sub_and_dub_episodes(episode_matches):
 def _pick_best_episode(episode_matches):
     if not episode_matches:
         return []
-    best = min(
-        episode_matches,
-        key=lambda row: (row.get("priority", 99), row.get("title_rank", 99)),
-    )
-    return [best]
+    return [min(episode_matches, key=lambda row: row["priority"])]
 
 
-def _is_better_episode(candidate, existing):
-    if not existing:
-        return True
-    candidate_priority = candidate.get("priority", 99)
-    existing_priority = existing.get("priority", 99)
-    if candidate_priority != existing_priority:
-        return candidate_priority < existing_priority
-    return candidate.get("title_rank", 99) < existing.get("title_rank", 99)
-
-
-def find_episodes_for_show(search_titles, season, episode, split_langs=True):
-    found = {}
-    for search_title in search_titles:
-        if not search_title:
-            continue
-        series_results = search_series(search_title)
-        if not series_results:
-            continue
-
-        variants = _get_series_variants(series_results)
-
+def find_episodes_for_show(search_titles, season, episode, split_langs=True, year=None, absolute=None):
+    # The site's own lists need one request and check every alias; they miss some shows, so search is the fallback.
+    lists = ("subbed-anime-list", "dubbed-anime-list") if split_langs else ("cartoon-list",)
+    lookups = [partial(_show_list, name) for name in lists]
+    lookups += [partial(search_series, title) for title in search_titles[:_MAX_SEARCHES]]
+    tried = set()
+    for lookup in lookups:
+        variants = [
+            row for row in _get_series_variants(lookup(), search_titles, year) if row["url"] not in tried
+        ]
+        tried.update(row["url"] for row in variants)
         all_episodes = []
         for series in variants:
             for row in get_episodes_from_series(series["url"]):
@@ -365,29 +339,10 @@ def find_episodes_for_show(search_titles, season, episode, split_langs=True):
                 row["series_url"] = series["url"]
                 all_episodes.append(row)
 
-        episode_matches = find_episode_match(all_episodes, season, episode, search_title)
-        if split_langs:
-            picked_matches = _pick_sub_and_dub_episodes(episode_matches)
-        else:
-            picked_matches = _pick_best_episode(episode_matches)
-
-        for match in picked_matches:
-            if split_langs:
-                lang = episode_lang(match)
-                existing = found.get(lang)
-                if _is_better_episode(match, existing):
-                    found[lang] = match
-            else:
-                existing = found.get("stream")
-                if _is_better_episode(match, existing):
-                    found["stream"] = match
-
-        if split_langs and "sub" in found and "dub" in found:
-            break
-        if not split_langs and found:
-            break
-
-    return list(found.values())
+        matches = find_episode_match(all_episodes, season, episode, split_langs, absolute)
+        if matches:
+            return _pick_sub_and_dub_episodes(matches) if split_langs else _pick_best_episode(matches)
+    return []
 
 
 def _unescape_html_url(url):
@@ -411,15 +366,7 @@ def _embed_api_origin(embed_url):
 
 
 def _find_embed_url(page_content, episode_url):
-    if '"vjs_iframe"' in page_content:
-        match = re.search(
-            r'<iframe id="(?:[a-zA-Z0-9-]+)" class="vjs_iframe" rel="nofollow" src="([^"]+)"',
-            page_content,
-            re.DOTALL,
-        )
-        if match:
-            return _ensure_full_url(episode_url, match.group(1)), True
-
+    # The free player goes first: vjs_iframe is often the Premium-only one on the same page.
     if 'uploads0" src=' in page_content:
         match = re.search(
             r'<iframe\s*id="(?:[a-zA-Z]+)uploads(?:[0-9]+)"\s*src="([^"]+)"',
@@ -428,6 +375,15 @@ def _find_embed_url(page_content, episode_url):
         )
         if match:
             return _ensure_full_url(episode_url, match.group(1)), False
+
+    if '"vjs_iframe"' in page_content:
+        match = re.search(
+            r'<iframe id="(?:[a-zA-Z0-9-]+)" class="vjs_iframe" rel="nofollow" src="([^"]+)"',
+            page_content,
+            re.DOTALL,
+        )
+        if match:
+            return _ensure_full_url(episode_url, match.group(1)), True
 
     if '-js-0" src=' in page_content:
         match = re.search(
@@ -617,6 +573,12 @@ def _premium_workaround_check(page_content, episode_url):
                     "referer": episode_url,
                 }
     return None
+
+
+def is_premium_only(episode_url):
+    """True when the page loads but offers no player to free visitors."""
+    page_content = _request("GET", episode_url)
+    return bool(page_content) and "Premium Users" in page_content and not _find_embed_url(page_content, episode_url)[0]
 
 
 def resolve_episode_page(episode_url):
